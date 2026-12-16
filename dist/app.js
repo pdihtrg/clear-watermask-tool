@@ -40,6 +40,35 @@ function cleanSVG(source, options) {
   root.setAttribute('width', w); root.setAttribute('height', h);
   return {svg:new XMLSerializer().serializeToString(root), width, height, removed};
 }
+const SVG_NS='http://www.w3.org/2000/svg';
+function pointsOf(value) { return (value.match(/[-+]?(?:\d*\.)?\d+(?:e[-+]?\d+)?/gi)||[]).map(Number).reduce((a,n,i,v)=>{if(i%2===0)a.push({x:n,y:v[i+1]});return a;},[]); }
+function cleanPoints(points) {
+  const p=points.filter((v,i)=>Number.isFinite(v.x)&&Number.isFinite(v.y)&&(!i||v.x!==points[i-1].x||v.y!==points[i-1].y));
+  if(p.length>1&&p[0].x===p.at(-1).x&&p[0].y===p.at(-1).y)p.pop();
+  let changed=true; while(changed&&p.length>=4){changed=false;for(let i=0;i<p.length;i++){const a=p[(i+p.length-1)%p.length],b=p[i],c=p[(i+1)%p.length];if((a.x===b.x&&b.x===c.x)||(a.y===b.y&&b.y===c.y)){p.splice(i,1);changed=true;break;}}}
+  if(p.length<4||p.some((v,i)=>{const n=p[(i+1)%p.length];return v.x!==n.x&&v.y!==n.y;}))throw Error('Khung cần có ít nhất 4 đỉnh và mọi cạnh phải ngang hoặc dọc.');
+  return p;
+}
+function badgePoint(points) { return points.reduce((best,p)=>p.y<best.y||p.y===best.y&&p.x<best.x?p:best,points[0]); }
+function readFrames(source) {
+  const doc=new DOMParser().parseFromString(source,'image/svg+xml');
+  return [...doc.querySelectorAll('g[id^="changelog-highlight-"]')].map((g,i)=>{const shape=[...g.children].find(n=>n.localName==='rect'||n.localName==='polygon');if(!shape)return null;
+    if(shape.localName==='polygon')return {id:g.id,points:cleanPoints(pointsOf(shape.getAttribute('points')||'')),badge:i+1};
+    const x=Number(shape.getAttribute('x')||0),y=Number(shape.getAttribute('y')||0),w=Number(shape.getAttribute('width')),h=Number(shape.getAttribute('height'));
+    return {id:g.id,points:cleanPoints([{x,y},{x:x+w,y},{x:x+w,y:y+h},{x,y:y+h}]),badge:i+1};
+  }).filter(Boolean);
+}
+function writeFrames(source,frames) {
+  const doc=new DOMParser().parseFromString(source,'image/svg+xml'),root=doc.documentElement;
+  for(const g of [...root.querySelectorAll('g[id^="changelog-highlight-"]')])g.remove();
+  frames.forEach((frame,i)=>{const g=doc.createElementNS(SVG_NS,'g');g.setAttribute('id',`changelog-highlight-${i+1}`);
+    const poly=doc.createElementNS(SVG_NS,'polygon');poly.setAttribute('points',cleanPoints(frame.points).map(p=>`${p.x},${p.y}`).join(' '));poly.setAttribute('fill','none');poly.setAttribute('stroke','#C62828');poly.setAttribute('stroke-opacity','1');poly.setAttribute('stroke-width','2.5');poly.setAttribute('stroke-linejoin','miter');g.append(poly);
+    const {x,y}=badgePoint(frame.points);
+    const circle=doc.createElementNS(SVG_NS,'circle');circle.setAttribute('cx',x);circle.setAttribute('cy',y);circle.setAttribute('r','11');circle.setAttribute('fill','#C62828');circle.setAttribute('fill-opacity','1');circle.setAttribute('stroke','#fff');circle.setAttribute('stroke-opacity','1');circle.setAttribute('stroke-width','1');
+    const text=doc.createElementNS(SVG_NS,'text');text.setAttribute('x',x);text.setAttribute('y',y);text.setAttribute('fill','#fff');text.setAttribute('fill-opacity','1');text.setAttribute('stroke','#C62828');text.setAttribute('stroke-opacity','1');text.setAttribute('font-family','Arial,sans-serif');text.setAttribute('font-size','12');text.setAttribute('font-weight','700');text.setAttribute('text-anchor','middle');text.setAttribute('dominant-baseline','central');text.textContent=String(i+1);g.append(circle,text);root.append(g);
+  });
+  return new XMLSerializer().serializeToString(root);
+}
 async function render(item, options) {
   if (item.url) URL.revokeObjectURL(item.url);
   item.url = null; item.blob = null; item.error = null;
@@ -97,8 +126,45 @@ function update() {
     const edit = document.createElement('details'); edit.className = 'element-editor';
     const summary = document.createElement('summary'); summary.textContent = 'Chọn phần tử cần xoá'; edit.append(summary);
     edit.addEventListener('toggle', () => { if (edit.open && !edit.dataset.loaded) loadElementChoices(item, edit); });
-    card.append(preview,info,edit); $('list').append(card);
+    const frames=document.createElement('details');frames.className='frame-editor';const frameSummary=document.createElement('summary');frameSummary.textContent='Khung đỏ · vẽ và tuỳ chỉnh';frames.append(frameSummary);
+    frames.addEventListener('toggle',()=>{if(frames.open&&!frames.dataset.loaded)loadFrameEditor(item,frames);});
+    card.append(preview,info,frames,edit); $('list').append(card);
   }
+}
+function loadFrameEditor(item,editor) {
+  editor.dataset.loaded='1';try{item.frames??=readFrames(item.source);}catch(e){editor.append(document.createTextNode(e.message));return;}
+  const toolbar=document.createElement('div');toolbar.className='frame-tools';
+  const add=document.createElement('button');add.className='secondary';add.textContent='+ Thêm khung chữ nhật';
+  const split=document.createElement('button');split.className='secondary';split.textContent='Bẻ góc cạnh đã chọn';split.disabled=true;
+  const remove=document.createElement('button');remove.className='text';remove.textContent='Xoá khung đã chọn';remove.disabled=true;
+  const apply=document.createElement('button');apply.textContent='Áp dụng vào bản xuất';
+  toolbar.append(add,split,remove,apply);const help=document.createElement('p');help.className='hint';help.textContent='Kéo phần trong để di chuyển; kéo tay nắm để dịch cạnh; nhấp đúp cạnh để tạo bậc. Kéo khung để chọn.';
+  const viewport=document.createElement('div');viewport.className='frame-viewport';editor.append(toolbar,help,viewport);
+  const doc=new DOMParser().parseFromString(cleanSVG(item.source,settings()).svg,'image/svg+xml'),root=doc.documentElement;
+  if(!root.hasAttribute('viewBox'))root.setAttribute('viewBox',`0 0 ${Number(root.getAttribute('width'))||1000} ${Number(root.getAttribute('height'))||1000}`);
+  root.removeAttribute('width');root.removeAttribute('height');root.setAttribute('preserveAspectRatio','xMidYMid meet');
+  for(const g of [...root.querySelectorAll('g[id^="changelog-highlight-"]')])g.remove();
+  const svg=document.importNode(root,true);viewport.replaceChildren(svg);svg.classList.add('frame-canvas');
+  let selected=-1,drag=null,selectedEdge=-1;
+  const vb=(svg.getAttribute('viewBox')||`0 0 ${Number(svg.getAttribute('width'))||1000} ${Number(svg.getAttribute('height'))||1000}`).trim().split(/[ ,]+/).map(Number);svg.setAttribute('viewBox',vb.join(' '));
+  const overlay=document.createElementNS(SVG_NS,'g');overlay.classList.add('frame-overlay');svg.append(overlay);
+  function cursorPoint(e){const p=svg.createSVGPoint();p.x=e.clientX;p.y=e.clientY;const q=p.matrixTransform(svg.getScreenCTM().inverse());return {x:q.x,y:q.y};}
+  function draw(){overlay.replaceChildren();item.frames.forEach((frame,fi)=>{const p=cleanPoints(frame.points);frame.points=p;const group=document.createElementNS(SVG_NS,'g');group.dataset.frame=fi;
+    const shape=document.createElementNS(SVG_NS,'polygon');shape.setAttribute('points',p.map(v=>`${v.x},${v.y}`).join(' '));shape.setAttribute('fill','#C62828');shape.setAttribute('fill-opacity',fi===selected?'.08':'0');shape.setAttribute('stroke','#C62828');shape.setAttribute('stroke-width',fi===selected?'2.5':'2');shape.setAttribute('vector-effect','non-scaling-stroke');shape.classList.add('frame-hit');group.append(shape);
+    const badge=badgePoint(p),circle=document.createElementNS(SVG_NS,'circle'),text=document.createElementNS(SVG_NS,'text');circle.setAttribute('cx',badge.x);circle.setAttribute('cy',badge.y);circle.setAttribute('r',Math.max(vb[2],vb[3])*.011);circle.setAttribute('fill','#C62828');circle.setAttribute('stroke','#fff');circle.setAttribute('stroke-width','1');circle.setAttribute('vector-effect','non-scaling-stroke');text.setAttribute('x',badge.x);text.setAttribute('y',badge.y);text.setAttribute('fill','#fff');text.setAttribute('font-size',String(Math.max(vb[2],vb[3])*.012));text.setAttribute('font-weight','700');text.setAttribute('font-family','Arial,sans-serif');text.setAttribute('text-anchor','middle');text.setAttribute('dominant-baseline','central');text.textContent=String(fi+1);group.append(circle,text);
+    if(fi===selected)p.forEach((a,i)=>{const b=p[(i+1)%p.length],handle=document.createElementNS(SVG_NS,'circle');handle.dataset.edge=i;handle.setAttribute('cx',(a.x+b.x)/2);handle.setAttribute('cy',(a.y+b.y)/2);handle.setAttribute('r',Math.max(vb[2],vb[3])*.008);handle.setAttribute('fill',i===selectedEdge?'#8E1B1B':'#C62828');handle.setAttribute('stroke','#fff');handle.setAttribute('stroke-width','2');handle.setAttribute('vector-effect','non-scaling-stroke');handle.classList.add('edge-handle');group.append(handle);});
+    overlay.append(group);
+  });remove.disabled=selected<0;split.disabled=selected<0||selectedEdge<0;}
+  function chooseEdge(target){selected=Number(target.closest('[data-frame]')?.dataset.frame??selected);selectedEdge=Number(target.dataset.edge);draw();}
+  add.onclick=()=>{const [x,y,w,h]=vb;const rw=w*.35,rh=h*.35,cx=x+w/2,cy=y+h/2;item.frames.push({points:[{x:cx-rw/2,y:cy-rh/2},{x:cx+rw/2,y:cy-rh/2},{x:cx+rw/2,y:cy+rh/2},{x:cx-rw/2,y:cy+rh/2}]});selected=item.frames.length-1;selectedEdge=-1;draw();};
+  remove.onclick=()=>{if(selected<0)return;item.frames.splice(selected,1);selected=Math.min(selected,item.frames.length-1);selectedEdge=-1;draw();};
+  function splitEdge(fi,ei){const p=item.frames[fi].points,a=p[ei],b=p[(ei+1)%p.length],horizontal=a.y===b.y,sign=(horizontal?1:-1)*(b[horizontal?'x':'y']>a[horizontal?'x':'y']?1:-1),depth=(horizontal?vb[3]:vb[2])*.035;
+    const at=(t,offset=0)=>horizontal?{x:a.x+(b.x-a.x)*t,y:a.y+offset}:{x:a.x+offset,y:a.y+(b.y-a.y)*t};const next=[...p.slice(0,ei+1),at(.34),at(.34,depth*sign),at(.66,depth*sign),at(.66),...p.slice(ei+1)];item.frames[fi].points=cleanPoints(next);selectedEdge=-1;draw();}
+  split.onclick=()=>{if(selected>=0&&selectedEdge>=0)splitEdge(selected,selectedEdge);};
+  apply.onclick=async()=>{try{item.source=writeFrames(item.source,item.frames);editor.dataset.loaded='';editor.replaceChildren();const card=editor.closest('.card');card?.querySelector('.element-editor')?.removeAttribute('data-loaded');await process([item],settings());editor.open=true;toast('Đã áp dụng khung đỏ vào bản xuất.');}catch(e){toast(e.message);}};
+  svg.addEventListener('pointerdown',e=>{const handle=e.target.closest('.edge-handle'),group=e.target.closest('[data-frame]');if(!group)return;const fi=Number(group.dataset.frame);if(handle){selected=fi;selectedEdge=Number(handle.dataset.edge);drag={type:'edge',fi,ei:selectedEdge,start:cursorPoint(e),points:item.frames[fi].points.map(p=>({...p}))};draw();}else{selected=fi;selectedEdge=-1;drag={type:'move',fi,start:cursorPoint(e),points:item.frames[fi].points.map(p=>({...p}))};draw();}svg.setPointerCapture(e.pointerId);});
+  svg.addEventListener('pointermove',e=>{if(!drag)return;const q=cursorPoint(e),dx=q.x-drag.start.x,dy=q.y-drag.start.y,frame=item.frames[drag.fi];frame.points=drag.points.map(p=>({...p}));if(drag.type==='move')frame.points=frame.points.map(p=>({x:p.x+dx,y:p.y+dy}));else{const a=drag.points[drag.ei],b=drag.points[(drag.ei+1)%drag.points.length];for(const index of [drag.ei,(drag.ei+1)%drag.points.length])if(a.y===b.y)frame.points[index].y+=dy;else frame.points[index].x+=dx;}draw();});
+  svg.addEventListener('pointerup',()=>{drag=null;});svg.addEventListener('dblclick',e=>{const group=e.target.closest('[data-frame]');if(!group)return;const fi=Number(group.dataset.frame),p=item.frames[fi].points,q=cursorPoint(e);let best=Infinity,edge=-1;for(let i=0;i<p.length;i++){const a=p[i],b=p[(i+1)%p.length],d=a.x===b.x?Math.abs(q.x-a.x):Math.abs(q.y-a.y);if(d<best){best=d;edge=i;}}selected=fi;selectedEdge=edge;splitEdge(fi,edge);});draw();
 }
 function elementPath(node) {
   const path=[];

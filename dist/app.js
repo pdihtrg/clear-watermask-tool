@@ -108,7 +108,7 @@ function update() {
   for (const item of items) {
     const card = document.createElement('article'); card.className = 'card';
     const preview = document.createElement('div'); preview.className = 'preview';
-    if (item.url) { const img = new Image(); img.src = item.url; img.alt = 'Bản xuất ' + item.file.name; preview.append(img); }
+    if (item.url) { const img = new Image(); img.src = item.url; img.alt = 'Bản xuất ' + item.file.name; preview.append(img); preview.title = 'Click để phóng to & chỉnh khung đỏ'; preview.onclick = () => openRedBoxEditor(item); }
     else preview.textContent = item.error ? 'Không thể xử lý' : 'Đang xử lý…';
     const info = document.createElement('div'); info.className = 'cardinfo';
     const name = document.createElement('p'); name.className = 'filename'; name.textContent = item.name; name.title = item.name;
@@ -120,7 +120,9 @@ function update() {
       const save = document.createElement('button'); save.textContent = `Tải ${item.format.toUpperCase()} ↓`; save.onclick = () => download(item.blob,item.name);
       const copy = document.createElement('button'); copy.className = 'secondary'; copy.textContent = item.format === 'svg' ? 'Copy mã SVG' : 'Copy ảnh PNG';
       copy.onclick = async () => { try { if (item.format === 'svg') { await navigator.clipboard.writeText(await item.blob.text()); toast('Đã copy mã SVG.'); } else { if (!navigator.clipboard?.write || !window.ClipboardItem) throw Error('Hãy mở web bằng HTTPS hoặc localhost trên Chrome/Edge để copy ảnh.'); await navigator.clipboard.write([new ClipboardItem({'image/png':item.copyBlob})]); toast('Đã copy ảnh PNG. Dán bằng Ctrl+V.'); } } catch (error) { toast(error.name === 'NotAllowedError' ? 'Chưa được cấp quyền clipboard. Bạn có thể tải file hoặc cho phép sao chép trong trình duyệt.' : error.message); } };
-      actions.append(save,copy); info.append(actions);
+      const redbox = document.createElement('button'); redbox.className = 'secondary'; redbox.textContent = 'Khung đỏ';
+      redbox.onclick = () => openRedBoxEditor(item);
+      actions.append(save,copy,redbox); info.append(actions);
     }
     const edit = document.createElement('details'); edit.className = 'element-editor';
     const summary = document.createElement('summary'); summary.textContent = 'Chọn phần tử cần xoá'; edit.append(summary);
@@ -253,3 +255,350 @@ async function makeZip(entries) {
 }
 $('downloadAll').onclick = async () => { $('downloadAll').disabled=true; try { const entries=items.filter(i=>i.blob); if(entries.length>65535) throw Error('Mỗi ZIP hỗ trợ tối đa 65535 file.'); download(await makeZip(entries),'SVG-Studio-exports.zip'); toast(`Đã tạo ZIP chứa ${entries.length} file ${settings().format.toUpperCase()}.`); } catch(e) {toast(e.message);} finally {update();} };
 $('scale').disabled = $('limit').disabled = $('background').disabled = $('format').value === 'svg';
+
+// --- Orthogonal Polygon Red-Box & Numbered Callout Editor ---
+const rbState = { item: null, doc: null, w: 1000, h: 800, boxes: [], selected: -1, selectedEdge: -1, zoom: 1, drag: null, drawMode: false, drawRect: null };
+function clientToSvg(e) {
+  const rect = $('rbStage').getBoundingClientRect();
+  return {
+    x: Math.max(0, Math.min(rbState.w, (e.clientX - rect.left) / rbState.zoom)),
+    y: Math.max(0, Math.min(rbState.h, (e.clientY - rect.top) / rbState.zoom))
+  };
+}
+function snapCoord(val, pts, axis) {
+  for (const p of pts) {
+    if (Math.abs(p[axis] - val) < 6) return p[axis];
+  }
+  return val;
+}
+function rectToPts(x, y, w, h) {
+  return [{ x, y }, { x: x + w, y }, { x: x + w, y: y + h }, { x, y: y + h }];
+}
+function parsePolyPoints(str) {
+  const nums = (str || '').trim().split(/[\s,]+/).map(Number).filter(Number.isFinite);
+  const pts = [];
+  for (let i = 0; i + 1 < nums.length; i += 2) pts.push({ x: nums[i], y: nums[i + 1] });
+  return pts.length >= 4 ? pts : null;
+}
+function signedArea(pts) {
+  let a = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const p = pts[i], q = pts[(i + 1) % pts.length];
+    a += p.x * q.y - q.x * p.y;
+  }
+  return a / 2;
+}
+function simplifyPts(pts) {
+  if (pts.length <= 4) return pts;
+  let cur = pts.map(p => ({ x: Math.round(p.x * 10) / 10, y: Math.round(p.y * 10) / 10 }));
+  let changed = true;
+  while (changed && cur.length > 4) {
+    changed = false;
+    for (let i = 0; i < cur.length && cur.length > 4; i++) {
+      const prev = cur[(i - 1 + cur.length) % cur.length];
+      const p = cur[i];
+      const next = cur[(i + 1) % cur.length];
+      const dup = Math.hypot(p.x - prev.x, p.y - prev.y) < 1.5;
+      const colX = Math.abs(prev.x - p.x) < 1.5 && Math.abs(p.x - next.x) < 1.5;
+      const colY = Math.abs(prev.y - p.y) < 1.5 && Math.abs(p.y - next.y) < 1.5;
+      if (dup || colX || colY) { cur.splice(i, 1); changed = true; break; }
+    }
+  }
+  return cur;
+}
+function polyBounds(pts) {
+  const xs = pts.map(p => p.x), ys = pts.map(p => p.y);
+  const minX = Math.min(...xs), maxX = Math.max(...xs), minY = Math.min(...ys), maxY = Math.max(...ys);
+  return { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
+}
+function badgeAnchor(pts) {
+  const minY = Math.min(...pts.map(p => p.y));
+  const topXs = pts.filter(p => Math.abs(p.y - minY) < 4).map(p => p.x);
+  return { x: Math.min(...topXs), y: minY };
+}
+function splitEdgeAtCursor(boxIdx, edgeIdx, svgPt, initialOffset = 28) {
+  const b = rbState.boxes[boxIdx];
+  if (!b || edgeIdx < 0 || edgeIdx >= b.pts.length) return -1;
+  const n = b.pts.length, a = b.pts[edgeIdx], c = b.pts[(edgeIdx + 1) % n];
+  const isH = Math.abs(a.y - c.y) <= Math.abs(a.x - c.x);
+  const len = isH ? Math.abs(c.x - a.x) : Math.abs(c.y - a.y);
+  if (len < 24) { toast('Cạnh quá ngắn để thêm điểm kéo.'); return -1; }
+  let t = 0.5;
+  if (svgPt) {
+    t = isH ? (svgPt.x - a.x) / (c.x - a.x) : (svgPt.y - a.y) / (c.y - a.y);
+    t = Math.max(0.15, Math.min(0.85, t));
+  }
+  const span = Math.min(0.22, Math.max(0.08, 36 / len));
+  const t1 = Math.max(0.05, t - span), t2 = Math.min(0.95, t + span);
+  const cw = signedArea(b.pts) > 0 ? 1 : -1;
+  let nx = 0, ny = 0;
+  if (isH) ny = (c.x >= a.x ? -1 : 1) * cw * initialOffset;
+  else nx = (c.y >= a.y ? 1 : -1) * cw * initialOffset;
+  const p1 = { x: a.x + (c.x - a.x) * t1, y: a.y + (c.y - a.y) * t1 };
+  const p2 = { x: p1.x + nx, y: p1.y + ny };
+  const p4 = { x: a.x + (c.x - a.x) * t2, y: a.y + (c.y - a.y) * t2 };
+  const p3 = { x: p4.x + nx, y: p4.y + ny };
+  b.pts.splice(edgeIdx + 1, 0, p1, p2, p3, p4);
+  rbState.selectedEdge = edgeIdx + 2;
+  return edgeIdx + 2;
+}
+function rbSetDrawMode(on) {
+  rbState.drawMode = on;
+  rbState.drawRect = null;
+  $('rbStage').classList.toggle('drawing', on);
+  $('rbAdd').textContent = on ? 'Đang khoanh vùng... (Huỷ)' : '+ Thêm khung đỏ';
+  $('rbAdd').style.borderColor = on ? '#c62828' : '';
+  $('rbAdd').style.color = on ? '#c62828' : '';
+}
+function rbSetZoom(z) {
+  rbState.zoom = Math.max(0.2, Math.min(3, z));
+  $('rbZoomLabel').textContent = Math.round(rbState.zoom * 100) + '%';
+  $('rbStage').style.transform = `scale(${rbState.zoom})`;
+}
+$('rbZoomIn').onclick = () => rbSetZoom(rbState.zoom + 0.15);
+$('rbZoomOut').onclick = () => rbSetZoom(rbState.zoom - 0.15);
+$('rbFit').onclick = () => {
+  const c = $('rbCanvas');
+  rbSetZoom(Math.min(1, (c.clientWidth - 48) / rbState.w, (c.clientHeight - 48) / rbState.h));
+};
+$('rbCancel').onclick = () => { rbSetDrawMode(false); $('rbModal').hidden = true; rbState.item = null; };
+$('rbAdd').onclick = () => { rbSetDrawMode(!rbState.drawMode); };
+async function openRedBoxEditor(item) {
+  try {
+    item.source ??= await item.file.text();
+    const doc = new DOMParser().parseFromString(item.source, 'image/svg+xml');
+    const root = doc.documentElement;
+    if (doc.querySelector('parsererror') || root.localName !== 'svg') return toast('Không thể đọc SVG.');
+    rbState.boxes = [];
+    for (const g of [...root.querySelectorAll('g[id^="changelog-highlight-"]')]) {
+      const poly = g.querySelector('polygon');
+      const rects = [...g.querySelectorAll('rect')];
+      const txt = g.querySelector('text');
+      const num = txt ? txt.textContent.trim() : String(rbState.boxes.length + 1);
+      if (poly) {
+        const pts = parsePolyPoints(poly.getAttribute('points'));
+        if (pts) rbState.boxes.push({ num, pts });
+      } else if (rects.length) {
+        const r = rects[0];
+        rbState.boxes.push({
+          num,
+          pts: rectToPts(parseFloat(r.getAttribute('x') || 50), parseFloat(r.getAttribute('y') || 50),
+            parseFloat(r.getAttribute('width') || 200), parseFloat(r.getAttribute('height') || 150))
+        });
+      }
+      g.remove();
+    }
+    const vb = (root.getAttribute('viewBox') || root.getAttribute('viewbox') || '').trim().split(/[\s,]+/).map(Number);
+    rbState.w = parseFloat(root.getAttribute('width')) || (vb.length === 4 ? vb[2] : 1200);
+    rbState.h = parseFloat(root.getAttribute('height')) || (vb.length === 4 ? vb[3] : 900);
+    rbState.item = item; rbState.doc = doc;
+    rbState.selected = rbState.boxes.length ? 0 : -1;
+    rbState.selectedEdge = rbState.boxes.length ? 0 : -1;
+    rbSetDrawMode(false);
+    $('rbTitle').textContent = 'Chỉnh sửa khung đỏ — ' + item.file.name;
+    $('rbStage').style.width = rbState.w + 'px';
+    $('rbStage').style.height = rbState.h + 'px';
+    $('rbModal').hidden = false;
+    rbRenderStage(); rbRenderList();
+    requestAnimationFrame(() => $('rbFit').click());
+  } catch (e) { toast(e.message); }
+}
+function rbRenderStage() {
+  const stage = $('rbStage'); stage.innerHTML = '';
+  const base = document.importNode(rbState.doc.documentElement, true);
+  base.setAttribute('width', rbState.w); base.setAttribute('height', rbState.h);
+  stage.appendChild(base);
+  const ns = 'http://www.w3.org/2000/svg';
+  const ov = document.createElementNS(ns, 'svg');
+  ov.setAttribute('class', 'rb-overlay'); ov.setAttribute('viewBox', `0 0 ${rbState.w} ${rbState.h}`);
+  ov.onmousedown = e => {
+    if (!rbState.drawMode) return;
+    e.stopPropagation(); e.preventDefault();
+    const p = clientToSvg(e);
+    rbState.drawRect = { sx: p.x, sy: p.y, x: p.x, y: p.y, w: 0, h: 0 };
+    rbRenderStage();
+  };
+  rbState.boxes.forEach((b, idx) => {
+    const g = document.createElementNS(ns, 'g');
+    const sel = idx === rbState.selected;
+    const pStr = b.pts.map(p => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
+    const poly = document.createElementNS(ns, 'polygon');
+    poly.setAttribute('points', pStr);
+    poly.setAttribute('fill', 'rgba(198,40,40,0.03)');
+    poly.setAttribute('stroke', '#C62828');
+    poly.setAttribute('stroke-width', sel ? 3 : 2.5);
+    poly.setAttribute('stroke-linejoin', 'miter');
+    poly.setAttribute('class', 'rb-drag');
+    poly.onmousedown = e => { if (!rbState.drawMode) rbStartDrag(e, idx, 'move', -1); };
+    g.appendChild(poly);
+
+    const anchor = badgeAnchor(b.pts), bs = 24;
+    const bx = Math.max(2, anchor.x - bs / 2), by = Math.max(2, anchor.y - bs / 2);
+    const br = document.createElementNS(ns, 'rect');
+    br.setAttribute('x', bx); br.setAttribute('y', by); br.setAttribute('width', bs); br.setAttribute('height', bs); br.setAttribute('rx', 4);
+    br.setAttribute('fill', '#C62828'); br.setAttribute('stroke', '#FFFFFF'); br.setAttribute('stroke-width', 1.5);
+    br.setAttribute('class', 'rb-drag'); br.onmousedown = e => { if (!rbState.drawMode) rbStartDrag(e, idx, 'move', -1); };
+    g.appendChild(br);
+    const t = document.createElementNS(ns, 'text');
+    t.setAttribute('x', bx + bs / 2); t.setAttribute('y', by + bs / 2 + 5);
+    t.setAttribute('text-anchor', 'middle'); t.setAttribute('font-family', 'sans-serif');
+    t.setAttribute('font-size', '14'); t.setAttribute('font-weight', 'bold'); t.setAttribute('fill', '#FFFFFF');
+    t.setAttribute('pointer-events', 'none'); t.textContent = b.num;
+    g.appendChild(t);
+
+    if (sel && !rbState.drawMode) {
+      b.pts.forEach((p, ei) => {
+        const q = b.pts[(ei + 1) % b.pts.length];
+        const isH = Math.abs(p.y - q.y) <= Math.abs(p.x - q.x);
+        if (ei === rbState.selectedEdge) {
+          const hl = document.createElementNS(ns, 'line');
+          hl.setAttribute('x1', p.x); hl.setAttribute('y1', p.y); hl.setAttribute('x2', q.x); hl.setAttribute('y2', q.y);
+          hl.setAttribute('class', 'rb-edge-sel'); hl.setAttribute('pointer-events', 'none');
+          g.appendChild(hl);
+        }
+        const hit = document.createElementNS(ns, 'line');
+        hit.setAttribute('x1', p.x); hit.setAttribute('y1', p.y); hit.setAttribute('x2', q.x); hit.setAttribute('y2', q.y);
+        hit.setAttribute('stroke', 'transparent'); hit.setAttribute('stroke-width', 16);
+        hit.setAttribute('class', isH ? 'rb-edge-h' : 'rb-edge-v');
+        const onEdgeDown = e => {
+          if (e.ctrlKey) {
+            e.stopPropagation(); e.preventDefault();
+            const newEi = splitEdgeAtCursor(idx, ei, clientToSvg(e), 0);
+            if (newEi >= 0) rbStartDrag(e, idx, isH ? 'edgeH' : 'edgeV', newEi);
+          } else {
+            rbStartDrag(e, idx, isH ? 'edgeH' : 'edgeV', ei);
+          }
+        };
+        hit.onmousedown = onEdgeDown;
+        g.appendChild(hit);
+
+        const mx = (p.x + q.x) / 2, my = (p.y + q.y) / 2, hs = 9;
+        const h = document.createElementNS(ns, 'rect');
+        h.setAttribute('x', mx - hs / 2); h.setAttribute('y', my - hs / 2); h.setAttribute('width', hs); h.setAttribute('height', hs); h.setAttribute('rx', 2);
+        h.setAttribute('class', 'rb-handle ' + (isH ? 'rb-edge-h' : 'rb-edge-v'));
+        h.onmousedown = onEdgeDown;
+        g.appendChild(h);
+      });
+    }
+    ov.appendChild(g);
+  });
+  if (rbState.drawRect && rbState.drawRect.w > 2 && rbState.drawRect.h > 2) {
+    const dr = document.createElementNS(ns, 'rect');
+    dr.setAttribute('x', rbState.drawRect.x); dr.setAttribute('y', rbState.drawRect.y);
+    dr.setAttribute('width', rbState.drawRect.w); dr.setAttribute('height', rbState.drawRect.h);
+    dr.setAttribute('fill', 'rgba(198,40,40,0.08)'); dr.setAttribute('stroke', '#C62828');
+    dr.setAttribute('stroke-width', 2.5); dr.setAttribute('stroke-dasharray', '6 4');
+    ov.appendChild(dr);
+  }
+  stage.appendChild(ov);
+}
+function rbRenderList() {
+  const list = $('rbList'); list.innerHTML = '';
+  rbState.boxes.forEach((b, idx) => {
+    const d = document.createElement('div'); d.className = 'rb-item' + (idx === rbState.selected ? ' active' : '');
+    d.onclick = () => { rbState.selected = idx; rbState.selectedEdge = 0; rbRenderStage(); rbRenderList(); };
+    const row = document.createElement('div'); row.className = 'rb-item-row';
+    const lbl = document.createElement('span'); lbl.textContent = 'Nhãn số:'; lbl.style.fontSize = '12px';
+    const inp = document.createElement('input'); inp.type = 'text'; inp.value = b.num;
+    inp.onclick = e => e.stopPropagation();
+    inp.oninput = () => { b.num = inp.value; rbRenderStage(); };
+    const del = document.createElement('button'); del.type = 'button'; del.className = 'secondary'; del.textContent = 'Xóa';
+    del.style.padding = '3px 8px'; del.style.fontSize = '11px'; del.style.color = '#c62828';
+    del.onclick = e => {
+      e.stopPropagation(); rbState.boxes.splice(idx, 1);
+      rbState.selected = Math.min(rbState.selected, rbState.boxes.length - 1);
+      rbState.selectedEdge = rbState.selected >= 0 ? 0 : -1;
+      rbRenderStage(); rbRenderList();
+    };
+    row.append(lbl, inp, del);
+    const box = polyBounds(b.pts), c = document.createElement('div'); c.className = 'rb-coords';
+    c.textContent = `${b.pts.length} đỉnh · x:${Math.round(box.x)} y:${Math.round(box.y)} (${Math.round(box.w)}×${Math.round(box.h)})`;
+    d.append(row, c); list.appendChild(d);
+  });
+}
+function rbStartDrag(e, idx, mode, edgeIdx) {
+  e.stopPropagation(); e.preventDefault();
+  const changed = rbState.selected !== idx || (edgeIdx >= 0 && rbState.selectedEdge !== edgeIdx);
+  rbState.selected = idx;
+  if (edgeIdx >= 0) rbState.selectedEdge = edgeIdx;
+  rbState.drag = {
+    idx, mode, edgeIdx, sx: e.clientX, sy: e.clientY,
+    origPts: rbState.boxes[idx].pts.map(p => ({ ...p }))
+  };
+  if (changed) { rbRenderStage(); rbRenderList(); }
+}
+window.addEventListener('mousemove', e => {
+  if (rbState.drawRect) {
+    const p = clientToSvg(e), d = rbState.drawRect;
+    d.x = Math.min(d.sx, p.x); d.y = Math.min(d.sy, p.y);
+    d.w = Math.abs(p.x - d.sx); d.h = Math.abs(p.y - d.sy);
+    rbRenderStage();
+    return;
+  }
+  if (!rbState.drag) return;
+  const dx = (e.clientX - rbState.drag.sx) / rbState.zoom, dy = (e.clientY - rbState.drag.sy) / rbState.zoom;
+  const b = rbState.boxes[rbState.drag.idx], orig = rbState.drag.origPts, n = orig.length;
+  if (rbState.drag.mode === 'move') {
+    b.pts = orig.map(p => ({ x: Math.max(0, p.x + dx), y: Math.max(0, p.y + dy) }));
+  } else if (rbState.drag.mode === 'edgeH') {
+    const i = rbState.drag.edgeIdx, j = (i + 1) % n;
+    b.pts = orig.map(p => ({ ...p }));
+    const ny = snapCoord(Math.max(0, orig[i].y + dy), orig, 'y');
+    b.pts[i].y = ny; b.pts[j].y = ny;
+  } else if (rbState.drag.mode === 'edgeV') {
+    const i = rbState.drag.edgeIdx, j = (i + 1) % n;
+    b.pts = orig.map(p => ({ ...p }));
+    const nx = snapCoord(Math.max(0, orig[i].x + dx), orig, 'x');
+    b.pts[i].x = nx; b.pts[j].x = nx;
+  }
+  rbRenderStage(); rbRenderList();
+});
+window.addEventListener('mouseup', () => {
+  if (rbState.drawRect) {
+    const d = rbState.drawRect;
+    rbSetDrawMode(false);
+    if (d.w >= 16 && d.h >= 16) {
+      rbState.boxes.push({ num: String(rbState.boxes.length + 1), pts: rectToPts(d.x, d.y, d.w, d.h) });
+      rbState.selected = rbState.boxes.length - 1; rbState.selectedEdge = 0;
+    }
+    rbRenderStage(); rbRenderList();
+    return;
+  }
+  if (rbState.drag) {
+    const b = rbState.boxes[rbState.drag.idx];
+    if (b) b.pts = simplifyPts(b.pts);
+    rbState.drag = null;
+    rbRenderStage(); rbRenderList();
+  }
+});
+$('rbApply').onclick = async () => {
+  if (!rbState.item || !rbState.doc) return;
+  const outDoc = rbState.doc.cloneNode(true), root = outDoc.documentElement, ns = 'http://www.w3.org/2000/svg', bs = 24;
+  rbState.boxes.forEach((b, i) => {
+    const g = outDoc.createElementNS(ns, 'g'); g.setAttribute('id', `changelog-highlight-${i + 1}`);
+    const p = outDoc.createElementNS(ns, 'polygon');
+    p.setAttribute('points', b.pts.map(pt => `${pt.x.toFixed(1)},${pt.y.toFixed(1)}`).join(' '));
+    p.setAttribute('fill', 'none'); p.setAttribute('stroke', '#C62828');
+    p.setAttribute('stroke-opacity', '1'); p.setAttribute('stroke-width', '2.5'); p.setAttribute('stroke-linejoin', 'miter');
+    g.appendChild(p);
+    const anchor = badgeAnchor(b.pts), bx = Math.max(2, anchor.x - bs / 2), by = Math.max(2, anchor.y - bs / 2);
+    const br = outDoc.createElementNS(ns, 'rect');
+    br.setAttribute('x', bx.toFixed(1)); br.setAttribute('y', by.toFixed(1)); br.setAttribute('width', bs); br.setAttribute('height', bs);
+    br.setAttribute('rx', '4'); br.setAttribute('ry', '4');
+    br.setAttribute('fill', '#C62828'); br.setAttribute('fill-opacity', '1');
+    br.setAttribute('stroke', '#FFFFFF'); br.setAttribute('stroke-opacity', '1'); br.setAttribute('stroke-width', '1.5');
+    g.appendChild(br);
+    const t = outDoc.createElementNS(ns, 'text');
+    t.setAttribute('x', (bx + bs / 2).toFixed(1)); t.setAttribute('y', (by + bs / 2 + 5).toFixed(1));
+    t.setAttribute('text-anchor', 'middle'); t.setAttribute('font-family', 'sans-serif');
+    t.setAttribute('font-size', '14'); t.setAttribute('font-weight', 'bold'); t.setAttribute('fill', '#FFFFFF'); t.setAttribute('fill-opacity', '1');
+    t.textContent = b.num;
+    g.appendChild(t);
+    root.appendChild(g);
+  });
+  rbState.item.source = new XMLSerializer().serializeToString(outDoc);
+  const targetItem = rbState.item, count = rbState.boxes.length;
+  $('rbModal').hidden = true; rbState.item = null;
+  await process([targetItem], settings());
+  toast(`Đã cập nhật ${count} khung đỏ vào bản xuất.`);
+};

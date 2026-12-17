@@ -316,6 +316,14 @@ function badgeAnchor(pts) {
   const topXs = pts.filter(p => Math.abs(p.y - minY) < 4).map(p => p.x);
   return { x: Math.min(...topXs), y: minY };
 }
+function getTagRect(b) {
+  const bs = Math.max(12, Math.min(96, Number(b.tagSize) || 24));
+  if (Number.isFinite(b.tagX) && Number.isFinite(b.tagY)) {
+    return { x: b.tagX, y: b.tagY, size: bs };
+  }
+  const anchor = badgeAnchor(b.pts);
+  return { x: Math.max(2, anchor.x - bs / 2), y: Math.max(2, anchor.y - bs / 2), size: bs };
+}
 function splitEdgeAtCursor(boxIdx, edgeIdx, svgPt, initialOffset = 28) {
   const b = rbState.boxes[boxIdx];
   if (!b || edgeIdx < 0 || edgeIdx >= b.pts.length) return -1;
@@ -377,13 +385,24 @@ async function openRedBoxEditor(item) {
       const num = txt ? txt.textContent.trim() : String(rbState.boxes.length + 1);
       if (poly) {
         const pts = parsePolyPoints(poly.getAttribute('points'));
-        if (pts) rbState.boxes.push({ num, pts });
+        if (pts) {
+          const br = rects[0];
+          rbState.boxes.push({
+            num, pts,
+            tagX: br ? parseFloat(br.getAttribute('x')) : null,
+            tagY: br ? parseFloat(br.getAttribute('y')) : null,
+            tagSize: br ? parseFloat(br.getAttribute('width') || 24) : 24
+          });
+        }
       } else if (rects.length) {
-        const r = rects[0];
+        const r = rects[0], br = rects[1];
         rbState.boxes.push({
           num,
           pts: rectToPts(parseFloat(r.getAttribute('x') || 50), parseFloat(r.getAttribute('y') || 50),
-            parseFloat(r.getAttribute('width') || 200), parseFloat(r.getAttribute('height') || 150))
+            parseFloat(r.getAttribute('width') || 200), parseFloat(r.getAttribute('height') || 150)),
+          tagX: br ? parseFloat(br.getAttribute('x')) : null,
+          tagY: br ? parseFloat(br.getAttribute('y')) : null,
+          tagSize: br ? parseFloat(br.getAttribute('width') || 24) : 24
         });
       }
       g.remove();
@@ -432,17 +451,17 @@ function rbRenderStage() {
     poly.onmousedown = e => { if (!rbState.drawMode) rbStartDrag(e, idx, 'move', -1); };
     g.appendChild(poly);
 
-    const anchor = badgeAnchor(b.pts), bs = 24;
-    const bx = Math.max(2, anchor.x - bs / 2), by = Math.max(2, anchor.y - bs / 2);
+    const tag = getTagRect(b), bs = tag.size, fs = Math.max(9, Math.round(bs * 0.58));
+    const bx = tag.x, by = tag.y;
     const br = document.createElementNS(ns, 'rect');
     br.setAttribute('x', bx); br.setAttribute('y', by); br.setAttribute('width', bs); br.setAttribute('height', bs); br.setAttribute('rx', 4);
     br.setAttribute('fill', '#C62828'); br.setAttribute('stroke', '#FFFFFF'); br.setAttribute('stroke-width', 1.5);
-    br.setAttribute('class', 'rb-drag'); br.onmousedown = e => { if (!rbState.drawMode) rbStartDrag(e, idx, 'move', -1); };
+    br.setAttribute('class', 'rb-drag'); br.onmousedown = e => { if (!rbState.drawMode) rbStartDrag(e, idx, 'tag', -1); };
     g.appendChild(br);
     const t = document.createElementNS(ns, 'text');
-    t.setAttribute('x', bx + bs / 2); t.setAttribute('y', by + bs / 2 + 5);
+    t.setAttribute('x', bx + bs / 2); t.setAttribute('y', by + bs / 2 + fs * 0.35);
     t.setAttribute('text-anchor', 'middle'); t.setAttribute('font-family', 'sans-serif');
-    t.setAttribute('font-size', '14'); t.setAttribute('font-weight', 'bold'); t.setAttribute('fill', '#FFFFFF');
+    t.setAttribute('font-size', String(fs)); t.setAttribute('font-weight', 'bold'); t.setAttribute('fill', '#FFFFFF');
     t.setAttribute('pointer-events', 'none'); t.textContent = b.num;
     g.appendChild(t);
 
@@ -498,10 +517,14 @@ function rbRenderList() {
     const d = document.createElement('div'); d.className = 'rb-item' + (idx === rbState.selected ? ' active' : '');
     d.onclick = () => { rbState.selected = idx; rbState.selectedEdge = 0; rbRenderStage(); rbRenderList(); };
     const row = document.createElement('div'); row.className = 'rb-item-row';
-    const lbl = document.createElement('span'); lbl.textContent = 'Nhãn số:'; lbl.style.fontSize = '12px';
-    const inp = document.createElement('input'); inp.type = 'text'; inp.value = b.num;
+    const lbl = document.createElement('span'); lbl.textContent = 'Tag:'; lbl.style.fontSize = '12px';
+    const inp = document.createElement('input'); inp.type = 'text'; inp.value = b.num; inp.style.width = '44px';
     inp.onclick = e => e.stopPropagation();
     inp.oninput = () => { b.num = inp.value; rbRenderStage(); };
+    const sz = document.createElement('input'); sz.type = 'number'; sz.min = '12'; sz.max = '96'; sz.value = String(b.tagSize || 24);
+    sz.title = 'Kích thước tag (px)'; sz.style.width = '50px';
+    sz.onclick = e => e.stopPropagation();
+    sz.oninput = () => { b.tagSize = Math.max(12, Math.min(96, Number(sz.value) || 24)); rbRenderStage(); };
     const del = document.createElement('button'); del.type = 'button'; del.className = 'secondary'; del.textContent = 'Xóa';
     del.style.padding = '3px 8px'; del.style.fontSize = '11px'; del.style.color = '#c62828';
     del.onclick = e => {
@@ -510,9 +533,9 @@ function rbRenderList() {
       rbState.selectedEdge = rbState.selected >= 0 ? 0 : -1;
       rbRenderStage(); rbRenderList();
     };
-    row.append(lbl, inp, del);
-    const box = polyBounds(b.pts), c = document.createElement('div'); c.className = 'rb-coords';
-    c.textContent = `${b.pts.length} đỉnh · x:${Math.round(box.x)} y:${Math.round(box.y)} (${Math.round(box.w)}×${Math.round(box.h)})`;
+    row.append(lbl, inp, sz, del);
+    const box = polyBounds(b.pts), tag = getTagRect(b), c = document.createElement('div'); c.className = 'rb-coords';
+    c.textContent = `${b.pts.length} đỉnh · khung:${Math.round(box.w)}×${Math.round(box.h)} · tag:${Math.round(tag.x)},${Math.round(tag.y)} (${Math.round(tag.size)}px)`;
     d.append(row, c); list.appendChild(d);
   });
 }
@@ -521,9 +544,13 @@ function rbStartDrag(e, idx, mode, edgeIdx) {
   const changed = rbState.selected !== idx || (edgeIdx >= 0 && rbState.selectedEdge !== edgeIdx);
   rbState.selected = idx;
   if (edgeIdx >= 0) rbState.selectedEdge = edgeIdx;
+  const b = rbState.boxes[idx], curTag = getTagRect(b);
   rbState.drag = {
     idx, mode, edgeIdx, sx: e.clientX, sy: e.clientY,
-    origPts: rbState.boxes[idx].pts.map(p => ({ ...p }))
+    origPts: b.pts.map(p => ({ ...p })),
+    origTagX: Number.isFinite(b.tagX) ? b.tagX : curTag.x,
+    origTagY: Number.isFinite(b.tagY) ? b.tagY : curTag.y,
+    hadCustomTag: Number.isFinite(b.tagX) && Number.isFinite(b.tagY)
   };
   if (changed) { rbRenderStage(); rbRenderList(); }
 }
@@ -538,8 +565,15 @@ window.addEventListener('mousemove', e => {
   if (!rbState.drag) return;
   const dx = (e.clientX - rbState.drag.sx) / rbState.zoom, dy = (e.clientY - rbState.drag.sy) / rbState.zoom;
   const b = rbState.boxes[rbState.drag.idx], orig = rbState.drag.origPts, n = orig.length;
-  if (rbState.drag.mode === 'move') {
+  if (rbState.drag.mode === 'tag') {
+    b.tagX = Math.max(0, rbState.drag.origTagX + dx);
+    b.tagY = Math.max(0, rbState.drag.origTagY + dy);
+  } else if (rbState.drag.mode === 'move') {
     b.pts = orig.map(p => ({ x: Math.max(0, p.x + dx), y: Math.max(0, p.y + dy) }));
+    if (rbState.drag.hadCustomTag) {
+      b.tagX = Math.max(0, rbState.drag.origTagX + dx);
+      b.tagY = Math.max(0, rbState.drag.origTagY + dy);
+    }
   } else if (rbState.drag.mode === 'edgeH') {
     const i = rbState.drag.edgeIdx, j = (i + 1) % n;
     b.pts = orig.map(p => ({ ...p }));
@@ -573,7 +607,7 @@ window.addEventListener('mouseup', () => {
 });
 $('rbApply').onclick = async () => {
   if (!rbState.item || !rbState.doc) return;
-  const outDoc = rbState.doc.cloneNode(true), root = outDoc.documentElement, ns = 'http://www.w3.org/2000/svg', bs = 24;
+  const outDoc = rbState.doc.cloneNode(true), root = outDoc.documentElement, ns = 'http://www.w3.org/2000/svg';
   rbState.boxes.forEach((b, i) => {
     const g = outDoc.createElementNS(ns, 'g'); g.setAttribute('id', `changelog-highlight-${i + 1}`);
     const p = outDoc.createElementNS(ns, 'polygon');
@@ -581,7 +615,8 @@ $('rbApply').onclick = async () => {
     p.setAttribute('fill', 'none'); p.setAttribute('stroke', '#C62828');
     p.setAttribute('stroke-opacity', '1'); p.setAttribute('stroke-width', '2.5'); p.setAttribute('stroke-linejoin', 'miter');
     g.appendChild(p);
-    const anchor = badgeAnchor(b.pts), bx = Math.max(2, anchor.x - bs / 2), by = Math.max(2, anchor.y - bs / 2);
+    const tag = getTagRect(b), bs = tag.size, fs = Math.max(9, Math.round(bs * 0.58));
+    const bx = tag.x, by = tag.y;
     const br = outDoc.createElementNS(ns, 'rect');
     br.setAttribute('x', bx.toFixed(1)); br.setAttribute('y', by.toFixed(1)); br.setAttribute('width', bs); br.setAttribute('height', bs);
     br.setAttribute('rx', '4'); br.setAttribute('ry', '4');
@@ -589,9 +624,9 @@ $('rbApply').onclick = async () => {
     br.setAttribute('stroke', '#FFFFFF'); br.setAttribute('stroke-opacity', '1'); br.setAttribute('stroke-width', '1.5');
     g.appendChild(br);
     const t = outDoc.createElementNS(ns, 'text');
-    t.setAttribute('x', (bx + bs / 2).toFixed(1)); t.setAttribute('y', (by + bs / 2 + 5).toFixed(1));
+    t.setAttribute('x', (bx + bs / 2).toFixed(1)); t.setAttribute('y', (by + bs / 2 + fs * 0.35).toFixed(1));
     t.setAttribute('text-anchor', 'middle'); t.setAttribute('font-family', 'sans-serif');
-    t.setAttribute('font-size', '14'); t.setAttribute('font-weight', 'bold'); t.setAttribute('fill', '#FFFFFF'); t.setAttribute('fill-opacity', '1');
+    t.setAttribute('font-size', String(fs)); t.setAttribute('font-weight', 'bold'); t.setAttribute('fill', '#FFFFFF'); t.setAttribute('fill-opacity', '1');
     t.textContent = b.num;
     g.appendChild(t);
     root.appendChild(g);
